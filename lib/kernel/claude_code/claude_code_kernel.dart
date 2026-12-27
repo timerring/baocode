@@ -28,7 +28,8 @@ import '../../models/model_runtime.dart';
 import '../../models/plugin_quota_windows.dart'
     show isPluginQuotaEmpty, maskPluginAccount, pluginQuotaToLimits;
 import '../../remote/port_forwards.dart';
-import '../../remote/remote_claude.dart' show remoteCoreOf;
+import '../../remote/remote_claude.dart'
+    show RemoteClaudeTransport, remoteCoreOf;
 import '../../remote/remote_location.dart';
 import '../../settings/user_settings.dart';
 import '../../swarm/swarm_model.dart';
@@ -326,6 +327,7 @@ class ClaudeCodeKernel
   final ProviderEnvironment _providerEnvironment;
   final Duration interruptTimeout;
   Timer? _cancelWatchdog;
+  Completer<void>? _remoteInterrupt;
 
   static Future<String?> _usageOn() async => null;
 
@@ -408,6 +410,10 @@ class ClaudeCodeKernel
   /// Writes wait on this: for the process to be ready, and for a rewind to
   /// land before the message that follows it.
   Future<void> _writes = Future.value();
+
+  /// A pending prompt belongs to one submission. Switching providers can
+  /// submit the same id again before the earlier callback runs.
+  final Map<String, Object> _pendingWrites = {};
 
   KernelHealth _health = KernelHealth.idle;
   String? _sessionId;
@@ -1301,6 +1307,8 @@ class ClaudeCodeKernel
   void _clearCancelWatchdog() {
     _cancelWatchdog?.cancel();
     _cancelWatchdog = null;
+    _remoteInterrupt?.complete();
+    _remoteInterrupt = null;
   }
 
   void _teardown() {
@@ -1326,31 +1334,62 @@ class ClaudeCodeKernel
     _releaseWanted = false;
   }
 
-  /// Runs [write] once ready and after the writes before it; a failure to
-  /// start ends the turn.
-  void _whenReady(void Function(ClaudeCodeTransport transport) write) {
-    _writes = _writes
-        .then((_) => _ensureStarted())
-        .then((_) {
-          if (_transport case final transport?) write(transport);
-        })
-        .catchError((Object error) {
-          if (_turn case final turn?) {
-            if (_transport == null &&
-                _turnKernels.isNotEmpty &&
-                _turnKernels.last.promptId == turn) {
-              _turnKernels.removeLast();
-            }
-            emit(
-              ItemUpserted(
-                nextSeq,
-                'error:$turn',
-                NoticeItem(NoticeKind.error, _health.message ?? '$error'),
-              ),
-            );
-            _endTurn(interrupted: true);
-          }
-        });
+  /// Only the submission that scheduled a write can send it or fail it.
+  void _whenReady(String id, void Function(ClaudeCodeTransport) write) {
+    final submission = Object();
+    _pendingWrites[id] = submission;
+    bool current() =>
+        !_disposed &&
+        _pendingWrites[id] == submission &&
+        (_turn == id || _queued.contains(id));
+    _writes = _writes.then((_) async {
+      try {
+        if (_remoteInterrupt case final interrupt?) await interrupt.future;
+        if (!current()) return;
+        if (!_running) await _ensureStarted();
+        if (!current()) return;
+        final transport = _transport;
+        if (transport == null) {
+          throw const ControlError('write', 'Claude Code stopped');
+        }
+        write(transport);
+      } on Object catch (error) {
+        if (!current()) return;
+        if (_queued.contains(id)) {
+          _holdPendingQueue();
+          return;
+        }
+        if (_transport == null && _turnKernels.lastOrNull?.promptId == id) {
+          _turnKernels.removeLast();
+        }
+        emit(
+          ItemUpserted(
+            nextSeq,
+            'error:$id',
+            NoticeItem(NoticeKind.error, _health.message ?? '$error'),
+          ),
+        );
+        _endTurn(interrupted: true);
+      } finally {
+        if (_pendingWrites[id] == submission) _pendingWrites.remove(id);
+      }
+    });
+  }
+
+  /// No command_lifecycle event will advance prompts awaiting a failed launch.
+  void _holdPendingQueue() {
+    for (final id in _queued.toList()) {
+      if (_pendingWrites.containsKey(id) || _held.containsKey(id)) {
+        _returnToComposer(id);
+      }
+    }
+  }
+
+  void _returnToComposer(String id) {
+    _pendingWrites.remove(id);
+    _queued.remove(id);
+    _held.remove(id);
+    emit(ItemRemoved(nextSeq, id, hold: _sentItem(_sent[id]!)));
   }
 
   Future<Map<String, Object?>> _request(
@@ -1531,7 +1570,10 @@ class ClaudeCodeKernel
 
   /// Starts a turn with [turn], or queues it behind the one running.
   void _submit(KernelTurn turn) {
-    final busy = _turn != null;
+    // An already queued prompt can start as the interrupted turn ends.
+    // Keep follow-ups behind it until the remote process settles.
+    final busy =
+        _turn != null || (_remoteInterrupt != null && _queued.isNotEmpty);
     final hold = busy && _holds;
     if (busy) {
       _queued.add(turn.id);
@@ -1606,10 +1648,9 @@ class ClaudeCodeKernel
   }
 
   void _write(KernelTurn turn, {required bool ask}) {
-    // The message may wait for the CLI to start.
-    final askEnded = _inAsk && !ask;
-    _inAsk = ask;
-    _whenReady((transport) {
+    _whenReady(turn.id, (transport) {
+      final askEnded = _inAsk && !ask;
+      _inAsk = ask;
       // Queued to go now, with tasks in the background: the CLI's interrupt
       // ends those too, so the CLI stops the turn for it itself, once the
       // call under way is done.
@@ -1828,9 +1869,10 @@ class ClaudeCodeKernel
   void cancel() {
     final turn = _turn;
     if (turn == null) return;
+    final pending = _pendingWrites.remove(turn);
     _stoppedTurns.add(turn);
     _endTurn(interrupted: true);
-    _interruptAndRecover();
+    if (pending == null) _interruptAndRecover();
   }
 
   /// Sends `interrupt` with a bounded timeout and tears down the underlying
@@ -1842,29 +1884,34 @@ class ClaudeCodeKernel
     final control = _control;
     if (!_running || transport == null || control == null) return;
     _clearCancelWatchdog();
+    // A resumable link replays every submitted write. Keep the follow-up
+    // local until this interrupt settles or teardown selects a new process.
+    if (transport is RemoteClaudeTransport) {
+      _remoteInterrupt = Completer<void>();
+    }
+    final interrupt = _remoteInterrupt;
+    bool current() =>
+        !_disposed &&
+        identical(_transport, transport) &&
+        identical(_remoteInterrupt, interrupt);
     unawaited(
       control
           .request('interrupt', const {}, interruptTimeout)
           .then(
             (_) {
-              if (_disposed ||
-                  !identical(_transport, transport) ||
-                  !_cliWorking) {
+              if (!current()) return;
+              if (!_cliWorking) {
+                _clearCancelWatchdog();
                 return;
               }
-              _clearCancelWatchdog();
               _cancelWatchdog = Timer(interruptTimeout, () {
-                if (_disposed ||
-                    !identical(_transport, transport) ||
-                    !_cliWorking) {
-                  return;
+                if (current() && _cliWorking) {
+                  _recoverFromStuckInterrupt(transport);
                 }
-                _recoverFromStuckInterrupt(transport);
               });
             },
             onError: (Object _) {
-              if (_disposed || !identical(_transport, transport)) return;
-              _recoverFromStuckInterrupt(transport);
+              if (current()) _recoverFromStuckInterrupt(transport);
             },
           ),
     );
@@ -1880,6 +1927,16 @@ class ClaudeCodeKernel
     _teardown();
     _translator.endTasks();
     _setHealth(KernelHealth.idle);
+    if (stuck is RemoteClaudeTransport) {
+      // The old session may still deliver these. Leave retry to the user.
+      // Newer local writes already have their own place in [_writes].
+      for (final id in inFlightQueued) {
+        if (_pendingWrites.containsKey(id)) continue;
+        _returnToComposer(id);
+      }
+      _release();
+      return;
+    }
     if (inFlightQueued.isNotEmpty) {
       final restoredHeld = <String, bool>{
         for (final id in inFlightQueued) id: _inAsk,
@@ -1910,9 +1967,10 @@ class ClaudeCodeKernel
   @override
   Future<bool> cancelQueued(String turnId) async {
     if (!_queued.contains(turnId)) return false;
-    if (_held.remove(turnId) != null) {
+    if (_held.remove(turnId) != null || _pendingWrites.remove(turnId) != null) {
       _queued.remove(turnId);
       _emitRemovedOrDefer(turnId);
+      _release();
       return true;
     }
     if (!_running) return false;
@@ -1937,7 +1995,7 @@ class ClaudeCodeKernel
     if (!_running) {
       // The queue is shown before the process finishes starting. Keep the
       // request behind its pending writes, then check the queue again.
-      _whenReady((_) {
+      _writes = _writes.then((_) {
         if (_running) sendQueuedNow(turnId);
       });
       return;
@@ -1990,7 +2048,7 @@ class ClaudeCodeKernel
     if (!_running) {
       // The queue is shown before the process finishes starting. Keep the
       // request behind its pending writes, then check the queue again.
-      _whenReady((_) {
+      _writes = _writes.then((_) {
         if (_running) moveQueued(turnId, index);
       });
       return;
@@ -3145,7 +3203,7 @@ class ClaudeCodeKernel
     if (id == null) return;
     switch (message['state']) {
       case 'started':
-        _clearCancelWatchdog();
+        if (!_stoppedTurns.contains(id)) _clearCancelWatchdog();
         if (_queued.remove(id)) {
           emit(
             ItemUpserted(nextSeq, id, switch (_sent[id]) {
@@ -3168,6 +3226,8 @@ class ClaudeCodeKernel
 
   void _result(Map<String, Object?> message) {
     _clearCancelWatchdog();
+    // An interrupted turn can finish while the next prompt is still local.
+    if (_pendingWrites.containsKey(_turn)) return;
     // The session's cost so far: the turn's is what it grew by (all of it
     // when it fell, the CLI having started over). On the first result of a
     // resumed session without an explicit turn_cost_usd, treat total_cost_usd
@@ -3956,7 +4016,7 @@ class ClaudeCodeKernel
       _tooOldExit = (executable, stderr);
       return;
     }
-    if (_turn != null) {
+    if (_turn != null && !_pendingWrites.containsKey(_turn)) {
       emit(
         ItemUpserted(
           nextSeq,
@@ -3969,6 +4029,7 @@ class ClaudeCodeKernel
       );
       _endTurn(interrupted: true);
     }
+    _holdPendingQueue();
     for (final id in _queued) {
       emit(ItemRemoved(nextSeq, id));
     }

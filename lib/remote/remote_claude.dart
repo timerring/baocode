@@ -673,15 +673,17 @@ class RemoteClaudeTransport implements ClaudeCodeTransport {
     }
     final client = await _clientOf(host);
     final cwd = RemoteLocation.pathOf(launch.cwd);
-    final env = await remoteModelEnvironment(client, launch.env);
-    final skillsRoot = await RemoteSkills.stageFor(client);
-    final started = launch.copyWith(
-      cwd: cwd,
-      env: env,
-      skillsDirectory: skillsRoot,
-    );
-    final forwarded = await PortForwards.instance.remoteEnvironment(host.host);
     try {
+      final env = await remoteModelEnvironment(client, launch.env);
+      final skillsRoot = await RemoteSkills.stageFor(client);
+      final started = launch.copyWith(
+        cwd: cwd,
+        env: env,
+        skillsDirectory: skillsRoot,
+      );
+      final forwarded = await PortForwards.instance.remoteEnvironment(
+        host.host,
+      );
       final process = await startRemoteCore(
         host,
         model: env != null,
